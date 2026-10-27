@@ -111,11 +111,11 @@ function asRecord(value: unknown): Record<string, unknown> {
 /** GET /health — light probe used for the status indicator. */
 export async function checkBackendHealth(): Promise<BackendHealth> {
   const raw = asRecord(await request<unknown>("/health", { method: "GET" }, HEALTH_TIMEOUT_MS));
-  const status = typeof raw.status === "string" ? raw.status : "ok";
+  const status = typeof raw["status"] === "string" ? raw["status"] : "ok";
   return {
     status,
-    modelLoaded: raw.model_loaded !== false,
-    device: typeof raw.device === "string" ? raw.device : null,
+    modelLoaded: raw["model_loaded"] !== false,
+    device: typeof raw["device"] === "string" ? raw["device"] : null,
     raw,
   };
 }
@@ -137,7 +137,7 @@ export async function fetchSupportedClasses(): Promise<string[]> {
     .map((entry) => {
       if (typeof entry === "string") return entry;
       const record = asRecord(entry);
-      const value = record.code ?? record.class_code ?? record.name ?? record.class;
+      const value = record["code"] ?? record["class_code"] ?? record["name"] ?? record["class"];
       return typeof value === "string" ? value : null;
     })
     .filter((code): code is string => typeof code === "string" && code.trim().length > 0)
@@ -156,8 +156,8 @@ function normalizeClassScores(value: unknown): ClassScore[] {
         continue;
       }
       const record = asRecord(item);
-      const code = record.code ?? record.class_code ?? record.class ?? record.name;
-      const score = record.score ?? record.probability ?? record.value;
+      const code = record["code"] ?? record["class_code"] ?? record["class"] ?? record["name"];
+      const score = record["score"] ?? record["probability"] ?? record["value"];
       if (typeof code === "string" && typeof score === "number") {
         entries.push({ code, score });
       }

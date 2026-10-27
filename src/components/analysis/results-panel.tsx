@@ -7,8 +7,8 @@ export type AnalysisStatus = "idle" | "pending" | "error" | "success";
 
 interface ResultsPanelProps {
   status: AnalysisStatus;
-  result?: PredictionResult;
-  error?: string;
+  result?: PredictionResult | undefined;
+  error?: string | undefined;
   onRetry: () => void;
 }
 
@@ -82,7 +82,7 @@ export function ResultsPanel({ status, result, error, onRetry }: ResultsPanelPro
   if (status === "success" && result) {
     const info = classInfo(result.predictedClass);
     const sorted = [...result.classScores].sort((a, b) => b.score - a.score);
-    const maxScore = sorted.length > 0 ? sorted[0].score : 0;
+    const maxScore = sorted[0]?.score ?? 0;
 
     return (
       <section className="space-y-6">

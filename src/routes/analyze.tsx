@@ -60,7 +60,7 @@ function AnalyzePage() {
   }, [file]);
 
   const mutation = useMutation({
-    mutationFn: classifyImage,
+    mutationFn: (input: File) => classifyImage(input),
     onMutate: () => {
       setStatus("pending");
       setError(undefined);

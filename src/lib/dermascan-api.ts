@@ -1,22 +1,32 @@
+
 /**
  * DermaScan AI API service.
- *
- * Single place that talks to the FastAPI analysis backend. The base URL comes
- * from VITE_API_BASE_URL (falls back to the documented local backend), so no
- * deployment URL is hardcoded anywhere else in the app.
+ * Connects the React frontend to the public Hugging Face Gradio Space.
  */
 
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+import { Client, handle_file } from "@gradio/client";
 
-function normalizeBaseUrl(url: string | undefined): string {
-  const trimmed = (url ?? "").trim().replace(/\/+$/, "");
-  return trimmed.length > 0 ? trimmed : DEFAULT_API_BASE_URL;
-}
-
-export const API_BASE_URL = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
+const SPACE_ID = "saamiyaaaaa/dermascan-ai";
 
 const HEALTH_TIMEOUT_MS = 10_000;
 const PREDICT_TIMEOUT_MS = 180_000;
+
+const CLASS_INFO: Record<string, string> = {
+  AKIEC: "Actinic keratoses / intraepithelial carcinoma",
+  BCC: "Basal cell carcinoma",
+  BKL: "Benign keratosis-like lesion",
+  DF: "Dermatofibroma",
+  MEL: "Melanoma",
+  NV: "Melanocytic nevus (mole)",
+  VASC: "Vascular lesion",
+};
+
+const DISPLAY_TO_CODE = Object.fromEntries(
+  Object.entries(CLASS_INFO).map(([code, name]) => [
+    `${name} (${code.toLowerCase()})`.toLowerCase(),
+    code,
+  ]),
+);
 
 export interface BackendHealth {
   status: string;
@@ -50,183 +60,175 @@ export class ApiError extends Error {
   }
 }
 
-function friendlyNetworkError(cause: unknown): ApiError {
-  const host = API_BASE_URL.replace(/^https?:\/\//, "");
-  return new ApiError(
-    `Could not reach the analysis backend at ${host}. Make sure the FastAPI server is running and accepts requests from this site.`,
-    { cause },
-  );
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): UnknownRecord {
+  return value && typeof value === "object"
+    ? (value as UnknownRecord)
+    : {};
 }
 
-async function request<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+function getString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
 
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE_URL}${path}`, { ...init, signal: controller.signal });
-  } catch (cause) {
-    if (cause instanceof DOMException && cause.name === "AbortError") {
-      throw new ApiError("The backend took too long to respond. Please try again.", { cause });
-    }
-    throw friendlyNetworkError(cause);
-  } finally {
-    clearTimeout(timer);
+function getCode(label: string): string {
+  const normalized = label.trim().toLowerCase();
+
+  if (DISPLAY_TO_CODE[normalized]) {
+    return DISPLAY_TO_CODE[normalized];
   }
 
-  if (!response.ok) {
-    const detail = await safeErrorDetail(response);
+  const match = normalized.match(/\(([a-z]+)\)\s*$/);
+  const matchedCode = match?.[1]?.toUpperCase();
+  if (matchedCode && CLASS_INFO[matchedCode]) {
+    return matchedCode;
+  }
+
+  const upper = label.trim().toUpperCase();
+  return CLASS_INFO[upper] ? upper : upper;
+}
+
+function normalizeScores(value: unknown): ClassScore[] {
+  const record = asRecord(value);
+
+  // Gradio Label may return { label, confidences: [{label, confidence}] }.
+  const confidences = record["confidences"];
+
+  if (Array.isArray(confidences)) {
+    return confidences.flatMap((item) => {
+      const entry = asRecord(item);
+      const label = getString(entry["label"]);
+      const score = entry["confidence"];
+
+      if (!label || typeof score !== "number" || !Number.isFinite(score)) {
+        return [];
+      }
+
+      return [{ code: getCode(label), score }];
+    });
+  }
+
+  // Also support a plain { "Class name": score } result.
+  return Object.entries(record).flatMap(([label, score]) => {
+    if (typeof score !== "number" || !Number.isFinite(score)) {
+      return [];
+    }
+
+    return [{ code: getCode(label), score }];
+  });
+}
+
+/** Checks whether the Hugging Face Space can be reached. */
+export async function checkBackendHealth(): Promise<BackendHealth> {
+  try {
+    const client = await Promise.race([
+      Client.connect(SPACE_ID),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Connection timed out")),
+          HEALTH_TIMEOUT_MS,
+        ),
+      ),
+    ]);
+
+    return {
+      status: "ok",
+      modelLoaded: true,
+      device: null,
+      raw: { space: SPACE_ID, connected: true },
+    };
+  } catch (cause) {
     throw new ApiError(
-      detail ?? `The backend returned an error (${response.status}). Please try again.`,
+      "Could not connect to the DermaScan AI Hugging Face Space. Please try again shortly.",
+      { cause },
     );
   }
-
-  try {
-    return (await response.json()) as T;
-  } catch (cause) {
-    throw new ApiError("The backend returned a response we couldn't read.", { cause });
-  }
 }
 
-async function safeErrorDetail(response: Response): Promise<string | null> {
-  try {
-    const body: unknown = await response.json();
-    if (body && typeof body === "object") {
-      const record = body as Record<string, unknown>;
-      for (const key of ["detail", "message", "error"]) {
-        const value = record[key];
-        if (typeof value === "string" && value.trim().length > 0) return value;
-      }
-    }
-  } catch {
-    // No JSON body — fall through.
-  }
-  return null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-}
-
-/** GET /health — light probe used for the status indicator. */
-export async function checkBackendHealth(): Promise<BackendHealth> {
-  const raw = asRecord(await request<unknown>("/health", { method: "GET" }, HEALTH_TIMEOUT_MS));
-  const status = typeof raw["status"] === "string" ? raw["status"] : "ok";
-  return {
-    status,
-    modelLoaded: raw["model_loaded"] !== false,
-    device: typeof raw["device"] === "string" ? raw["device"] : null,
-    raw,
-  };
-}
-
-/** GET /classes — the lesion classes the deployed model supports. */
+/** The seven classes supported by the deployed model. */
 export async function fetchSupportedClasses(): Promise<string[]> {
-  const raw: unknown = await request<unknown>("/classes", { method: "GET" }, HEALTH_TIMEOUT_MS);
-  let entries: unknown[] = [];
-
-  if (Array.isArray(raw)) {
-    entries = raw;
-  } else {
-    const record = asRecord(raw);
-    const container = ["classes", "data", "items", "results"].find((key) => Array.isArray(record[key]));
-    if (container) entries = record[container] as unknown[];
-  }
-
-  const codes = entries
-    .map((entry) => {
-      if (typeof entry === "string") return entry;
-      const record = asRecord(entry);
-      const value = record["code"] ?? record["class_code"] ?? record["name"] ?? record["class"];
-      return typeof value === "string" ? value : null;
-    })
-    .filter((code): code is string => typeof code === "string" && code.trim().length > 0)
-    .map((code) => code.trim().toUpperCase());
-
-  return Array.from(new Set(codes));
+  return Object.keys(CLASS_INFO);
 }
 
-function normalizeClassScores(value: unknown): ClassScore[] {
-  const entries: ClassScore[] = [];
+/** Sends an image to the Gradio /predict endpoint. */
+export async function classifyImage(
+  file: File,
+  _options?: { includeHeatmap?: boolean },
+): Promise<PredictionResult> {
+  try {
+    const client = await Client.connect(SPACE_ID);
 
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "number") {
-        entries.push({ code: item[0], score: item[1] });
-        continue;
-      }
-      const record = asRecord(item);
-      const code = record["code"] ?? record["class_code"] ?? record["class"] ?? record["name"];
-      const score = record["score"] ?? record["probability"] ?? record["value"];
-      if (typeof code === "string" && typeof score === "number") {
-        entries.push({ code, score });
-      }
+    const response = await Promise.race([
+      client.predict("/predict", {
+        image: await handle_file(file),
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Prediction timed out")),
+          PREDICT_TIMEOUT_MS,
+        ),
+      ),
+    ]);
+
+    const outputs = response.data as unknown[];
+
+    if (!Array.isArray(outputs) || outputs.length < 3) {
+      throw new ApiError("The model returned an unexpected response.");
     }
-  } else if (value && typeof value === "object") {
-    for (const [code, score] of Object.entries(value)) {
-      if (typeof score === "number") entries.push({ code, score });
+
+    const classScores = normalizeScores(outputs[0]);
+    const details = getString(outputs[1]);
+    const disclaimer = getString(outputs[2]);
+
+    if (classScores.length === 0) {
+      throw new ApiError("The model returned no class scores.");
     }
+
+    const sortedScores = [...classScores].sort(
+      (a, b) => b.score - a.score,
+    );
+
+    const best = sortedScores[0];
+
+    if (!best) {
+      throw new ApiError("The model returned no valid class scores.");
+    }
+
+    const className = CLASS_INFO[best.code] ?? best.code;
+
+    // Scores from Gradio are fractions; normalize to percentages for the UI.
+    const modelScore =
+      best.score > 1 ? best.score / 100 : best.score;
+
+    return {
+      predictedClass: best.code,
+      className,
+      modelScore,
+      classScores: classScores.map((item) => ({
+        ...item,
+        score: item.score > 1 ? item.score / 100 : item.score,
+      })),
+      description: details,
+      nextSteps: [
+        "If you are concerned about a skin lesion, seek assessment from a qualified dermatologist.",
+      ],
+      heatmapDataUrl: null,
+      heatmapError: null,
+      disclaimer:
+        disclaimer ||
+        "Research prototype only. This output is not a medical diagnosis or a substitute for assessment by a qualified dermatologist.",
+      scoreNote:
+        "Scores are model outputs, not calibrated clinical probabilities.",
+    };
+  } catch (cause) {
+    if (cause instanceof ApiError) throw cause;
+
+    throw new ApiError(
+      cause instanceof Error
+        ? `Prediction failed: ${cause.message}`
+        : "Prediction failed. Please try again.",
+      { cause },
+    );
   }
-
-  return entries
-    .map((entry) => ({ code: entry.code.toUpperCase(), score: entry.score }))
-    .filter((entry) => Number.isFinite(entry.score));
-}
-
-function normalizeNextSteps(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return value.filter((step): step is string => typeof step === "string" && step.trim().length > 0);
-  }
-  if (typeof value === "string" && value.trim().length > 0) {
-    return value
-      .split(/\n+/)
-      .map((step) => step.trim())
-      .filter(Boolean);
-  }
-  return [];
-}
-
-function normalizeHeatmap(value: unknown): string | null {
-  if (typeof value !== "string" || value.trim().length === 0) return null;
-  return value.startsWith("data:") ? value : `data:image/png;base64,${value}`;
-}
-
-/**
- * POST /predict?include_heatmap=false — multipart upload, field name `file`.
- * Long timeout: real model inference can take a while on CPU.
- */
-export async function classifyImage(file: File, options?: { includeHeatmap?: boolean }): Promise<PredictionResult> {
-  const includeHeatmap = options?.includeHeatmap ?? false;
-
-  const form = new FormData();
-  form.append("file", file);
-
-  const raw = asRecord(
-    await request<unknown>(
-      `/predict?include_heatmap=${includeHeatmap ? "true" : "false"}`,
-      { method: "POST", body: form },
-      PREDICT_TIMEOUT_MS,
-    ),
-  );
-
-  const predictedClass =
-    typeof raw.predicted_class === "string" ? raw.predicted_class.toUpperCase() : "";
-  const modelScore = typeof raw.model_score === "number" ? raw.model_score : NaN;
-
-  if (!predictedClass) {
-    throw new ApiError("The backend response didn't include a predicted class.");
-  }
-
-  return {
-    predictedClass,
-    className: typeof raw.class_name === "string" ? raw.class_name : predictedClass,
-    modelScore,
-    classScores: normalizeClassScores(raw.class_scores),
-    description: typeof raw.description === "string" ? raw.description : "",
-    nextSteps: normalizeNextSteps(raw.next_steps),
-    heatmapDataUrl: normalizeHeatmap(raw.heatmap_png_base64),
-    heatmapError: typeof raw.heatmap_error === "string" ? raw.heatmap_error : null,
-    disclaimer: typeof raw.disclaimer === "string" ? raw.disclaimer : "",
-    scoreNote: typeof raw.score_note === "string" ? raw.score_note : "",
-  };
 }
